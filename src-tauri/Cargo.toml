@@ -1,0 +1,30 @@
+[package]
+name = "monitor-switch"
+version = "0.1.0"
+description = "Monitor Switch"
+authors = ["Diddlik"]
+license = "MIT"
+edition = "2021"
+
+[lib]
+name = "monitor_switch_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2"
+tauri-plugin-autostart = "2"
+tauri-plugin-updater = "2.14.1"
+tauri-plugin-opener = "2.7.3"
+tauri-plugin-global-shortcut = "2"
+tiny_http = "0.12"
+getrandom = "0.3"
+semver = "1.0.28"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+panic = "abort"

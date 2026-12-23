@@ -8,6 +8,8 @@ use tauri::{
     WebviewWindow, WebviewWindowBuilder,
 };
 
+use crate::AppState;
+
 #[link(name = "user32")]
 extern "system" {
     fn GetForegroundWindow() -> *mut std::ffi::c_void;
@@ -133,6 +135,9 @@ pub fn show_popup(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(POPUP) {
         let _ = window.show();
         let _ = window.set_focus();
+        if let Some(state) = app.try_state::<AppState>() {
+            state.core.automation.check_now();
+        }
         // Die Oberfläche lädt die Werte bei jedem Zeigen neu.
         let _ = app.emit("reload", ());
     }

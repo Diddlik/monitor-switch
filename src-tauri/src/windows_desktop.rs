@@ -1,5 +1,6 @@
 //! Zugriff auf den Windows-Desktop über `QueryDisplayConfig` und
-//! `SetDisplayConfig`. `unsafe` gibt es nur hier und in `nvapi`.
+//! `SetDisplayConfig`. `unsafe` gibt es nur hier, in `nvapi`,
+//! `display_power`, `msi_usb` und `window`.
 
 use std::collections::HashSet;
 use std::ffi::c_void;

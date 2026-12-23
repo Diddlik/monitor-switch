@@ -4,7 +4,7 @@
 //! Hier steht nur die Entscheidung, wann die Regel greift. Lesen und Schalten
 //! übernimmt `app_core`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
@@ -16,6 +16,12 @@ const CONFIRMATIONS: u32 = 2;
 const WAKE_GAP: Duration = Duration::from_secs(15);
 /// So oft wird eine fehlgeschlagene Änderung insgesamt versucht.
 const MAX_ATTEMPTS: u32 = 3;
+/// So viele Abfragen fallen nach dem Einschalten der Bildschirme aus, damit die
+/// Monitore erst wieder richtig antworten.
+const SETTLE_POLLS: u32 = 3;
+/// So oft darf die Automatik einen Monitor nach einem Ereignis höchstens über
+/// DDC/CI fragen. Jede Abfrage kann sein Menü schließen, deshalb nie dauerhaft.
+const DDC_READS: u32 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
@@ -24,13 +30,27 @@ pub struct Rule {
     pub pc_input: u8,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Track {
     /// Eingang, für den die Regel zuletzt angewendet wurde.
     handled: Option<u8>,
     candidate: Option<u8>,
     seen: u32,
     attempts: u32,
+    /// Noch erlaubte Abfragen über DDC/CI.
+    ddc_reads: u32,
+}
+
+impl Default for Track {
+    fn default() -> Self {
+        Self {
+            handled: None,
+            candidate: None,
+            seen: 0,
+            attempts: 0,
+            ddc_reads: DDC_READS,
+        }
+    }
 }
 
 pub struct Automation {
@@ -38,6 +58,9 @@ pub struct Automation {
     last_poll: Mutex<Option<SystemTime>>,
     paused: AtomicBool,
     stopped: AtomicBool,
+    /// Windows hat die Bildschirme ausgeschaltet.
+    displays_off: AtomicBool,
+    settle_polls: AtomicU32,
 }
 
 impl Automation {
@@ -48,6 +71,8 @@ impl Automation {
             last_poll: Mutex::new(None),
             paused: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            displays_off: AtomicBool::new(false),
+            settle_polls: AtomicU32::new(0),
         }
     }
 
@@ -100,6 +125,57 @@ impl Automation {
         !self.is_paused() && !self.stopped.load(Ordering::SeqCst)
     }
 
+    /// Solange die Bildschirme aus sind, wird kein Monitor gefragt: Das könnte
+    /// ihn wecken, und im Standby gemeldete Eingänge sind nicht verlässlich.
+    pub fn set_displays_off(&self, off: bool) {
+        if off {
+            self.check_now();
+            self.settle_polls.store(SETTLE_POLLS, Ordering::SeqCst);
+        }
+        self.displays_off.store(off, Ordering::SeqCst);
+    }
+
+    pub fn displays_off(&self) -> bool {
+        self.displays_off.load(Ordering::SeqCst)
+    }
+
+    /// Vor jeder Abfrage. Liefert `false`, wenn sie wegen des Standbys der
+    /// Monitore ausfällt. Was die Regel schon erledigt hat, bleibt dabei gemerkt.
+    pub fn displays_ready(&self) -> bool {
+        let settled = !self.displays_off()
+            && self
+                .settle_polls
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_err();
+        if !settled {
+            // Messungen von vor dem Standby zählen nicht mehr mit.
+            for (_, track) in self.lock().iter_mut() {
+                track.candidate = None;
+            }
+        }
+        settled
+    }
+
+    /// Liest den Eingang auch bei Monitoren ohne USB wieder, bis er feststeht.
+    /// Was die Regel schon erledigt hat, bleibt dabei gemerkt.
+    pub fn check_now(&self) {
+        for (_, track) in self.lock().iter_mut() {
+            track.candidate = None;
+            track.ddc_reads = DDC_READS;
+        }
+    }
+
+    /// Verbraucht eine Abfrage über DDC/CI. `false`, wenn keine mehr erlaubt ist.
+    pub fn take_ddc_read(&self, monitor: &str) -> bool {
+        let mut entries = self.lock();
+        let Some((_, track)) = entries.iter_mut().find(|(r, _)| r.monitor == monitor) else {
+            return false;
+        };
+        let allowed = track.ddc_reads > 0;
+        track.ddc_reads = track.ddc_reads.saturating_sub(1);
+        allowed
+    }
+
     /// Vor jeder Abfrage. Nach dem Aufwachen gilt der alte Stand nicht mehr.
     pub fn begin_poll(&self, now: SystemTime) {
         let mut last = self.last_poll.lock().unwrap_or_else(|p| p.into_inner());
@@ -121,8 +197,14 @@ impl Automation {
             track.seen = 1;
             track.attempts = 0;
         }
-        (track.seen >= CONFIRMATIONS && track.handled != Some(input))
-            .then_some(input == rule.pc_input)
+        if track.seen < CONFIRMATIONS {
+            return None;
+        }
+        if track.handled == Some(input) {
+            track.ddc_reads = 0;
+            return None;
+        }
+        Some(input == rule.pc_input)
     }
 
     /// Meldet, ob die Änderung geklappt hat. Fehler werden begrenzt wiederholt.
@@ -137,6 +219,9 @@ impl Automation {
         if success || track.attempts >= MAX_ATTEMPTS {
             track.handled = Some(input);
             track.attempts = 0;
+            track.ddc_reads = 0;
+        } else {
+            track.ddc_reads = DDC_READS;
         }
     }
 

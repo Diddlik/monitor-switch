@@ -111,6 +111,10 @@ pub trait MonitorAccess: Send + Sync {
     fn list_monitors(&self) -> Result<Vec<MonitorHandle>, MonitorError>;
     fn read_vcp(&self, monitor: &MonitorHandle, code: u8) -> Result<VcpValue, DdcError>;
     fn write_vcp(&self, monitor: &MonitorHandle, code: u8, value: u16) -> Result<(), DdcError>;
+    /// Eingang per USB, ohne DDC/CI. `None`, wenn das nicht geht.
+    fn read_input_usb(&self, _edid_id: &str) -> Option<u8> {
+        None
+    }
 }
 
 /// Austauschbare Uhr für Wartezeiten, damit Tests nicht wirklich warten.
@@ -136,6 +140,10 @@ const INPUT_CONFIRM_INTERVAL: Duration = Duration::from_millis(500);
 /// `set_input` einen eigenen Weg.
 fn is_picture_value(code: u8) -> bool {
     matches!(code, VCP_BRIGHTNESS | VCP_CONTRAST | VCP_VOLUME)
+}
+
+fn is_known_input(edid_id: &str, code: u8) -> bool {
+    code != 0 && profile_for(edid_id).is_none_or(|p| p.inputs.iter().any(|(c, _)| *c == code))
 }
 
 fn map_ddc_error(error: DdcError) -> MonitorError {
@@ -245,13 +253,20 @@ impl<A: MonitorAccess> MonitorService<A> {
             .read_vcp(&handle, VCP_INPUT)
             .map_err(map_ddc_error)?;
         let code = value.current as u8;
-        let known = profile_for(&edid_id).is_none_or(|p| p.inputs.iter().any(|(c, _)| *c == code));
-        if code == 0 || !known {
+        if !is_known_input(&edid_id, code) {
             return Err(MonitorError::InvalidValue(format!(
                 "monitor reported unknown input 0x{code:02X}"
             )));
         }
         Ok(code)
+    }
+
+    /// Liest den Eingang per USB. Fragt dabei keinen Monitor über DDC/CI, auch
+    /// nicht nach seiner EDID.
+    pub fn read_input_usb(&self, edid_id: &str) -> Option<u8> {
+        self.access
+            .read_input_usb(edid_id)
+            .filter(|code| is_known_input(edid_id, *code))
     }
 
     /// EDID-Kennung eines Monitors, sofern kein zweiter dasselbe Modell ist.

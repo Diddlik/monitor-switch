@@ -220,6 +220,10 @@ fn read_edid(
 }
 
 impl MonitorAccess for NvapiAccess {
+    fn read_input_usb(&self, edid_id: &str) -> Option<u8> {
+        crate::msi_usb::read_input(edid_id)
+    }
+
     fn list_monitors(&self) -> Result<Vec<MonitorHandle>, MonitorError> {
         let qi = self.initialize()?;
         let enum_gpus: FnEnumPhysicalGpus = nv_fn(qi, FN_ENUM_PHYSICAL_GPUS)?;

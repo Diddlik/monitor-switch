@@ -121,12 +121,19 @@ impl<A: MonitorAccess, D: DesktopAccess> Core<A, D> {
             return false;
         }
         self.automation.begin_poll(now);
+        if !self.automation.displays_ready() {
+            return false;
+        }
         let mut changed = false;
         for rule in self.automation.rules() {
             // Antwortet der Monitor nicht, bleibt alles, wie es ist.
-            let Ok(input) = self.monitors.read_input(&rule.monitor) else {
+            let Some(input) = self.measure(&rule.monitor) else {
                 continue;
             };
+            // Während des Lesens in den Standby gegangen: Messung verwerfen.
+            if self.automation.displays_off() {
+                return changed;
+            }
             let Some(active) = self.automation.measured(&rule.monitor, input) else {
                 continue;
             };
@@ -136,6 +143,18 @@ impl<A: MonitorAccess, D: DesktopAccess> Core<A, D> {
             }
         }
         changed
+    }
+
+    /// Eingang per USB. Ohne USB über DDC/CI, aber nur nach einem Ereignis, denn
+    /// das schließt das Menü des Monitors.
+    fn measure(&self, monitor: &str) -> Option<u8> {
+        if let Some(input) = self.monitors.read_input_usb(monitor) {
+            return Some(input);
+        }
+        if !self.automation.take_ddc_read(monitor) {
+            return None;
+        }
+        self.monitors.read_input(monitor).ok()
     }
 
     fn apply_rule(&self, monitor: &str, input: u8, active: bool) {
@@ -167,6 +186,7 @@ pub(crate) mod tests {
     use crate::ddc::{DdcError, VcpValue};
     use crate::desktop::tests::{layout, FakeDesktop, NoWait, TempFile};
     use crate::monitor::MonitorHandle;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -246,14 +266,21 @@ pub(crate) mod tests {
     pub struct Inputs {
         input: Mutex<Option<u8>>,
         brightness: Mutex<u16>,
+        /// Ist der MSI per USB erreichbar?
+        usb: AtomicBool,
+        usb_reads: AtomicU32,
+        /// Zugriffe ohne USB, auch das Auflisten.
+        accesses: AtomicU32,
     }
     impl MonitorAccess for Arc<Inputs> {
         fn list_monitors(&self) -> Result<Vec<MonitorHandle>, MonitorError> {
+            self.accesses.fetch_add(1, Ordering::SeqCst);
             Ok(["GSM9E80", "MSI3CD7"]
                 .map(|id| MonitorHandle::new(id, id))
                 .to_vec())
         }
         fn read_vcp(&self, monitor: &MonitorHandle, code: u8) -> Result<VcpValue, DdcError> {
+            self.accesses.fetch_add(1, Ordering::SeqCst);
             let input = *self.input.lock().unwrap();
             let current = match (monitor.id.as_str(), code, input) {
                 ("MSI3CD7", _, None) => return Err(DdcError::Transport("silent".to_string())),
@@ -277,6 +304,13 @@ pub(crate) mod tests {
             }
             Ok(())
         }
+        fn read_input_usb(&self, edid_id: &str) -> Option<u8> {
+            self.usb_reads.fetch_add(1, Ordering::SeqCst);
+            if edid_id != "MSI3CD7" || !self.usb.load(Ordering::SeqCst) {
+                return None;
+            }
+            *self.input.lock().unwrap()
+        }
     }
 
     pub struct Bench {
@@ -297,6 +331,9 @@ pub(crate) mod tests {
             let inputs = Arc::new(Inputs {
                 input: Mutex::new(Some(input)),
                 brightness: Mutex::new(10),
+                usb: AtomicBool::new(true),
+                usb_reads: AtomicU32::new(0),
+                accesses: AtomicU32::new(0),
             });
             Self {
                 core: Arc::new(Core::new(
@@ -312,6 +349,17 @@ pub(crate) mod tests {
         }
         pub fn show(&self, input: Option<u8>) {
             *self.inputs.input.lock().unwrap() = input;
+        }
+        fn without_usb(input: u8) -> Self {
+            let bench = Self::new(input);
+            bench.inputs.usb.store(false, Ordering::SeqCst);
+            bench
+        }
+        fn accesses(&self) -> u32 {
+            self.inputs.accesses.load(Ordering::SeqCst)
+        }
+        fn usb_reads(&self) -> u32 {
+            self.inputs.usb_reads.load(Ordering::SeqCst)
         }
         fn poll(&mut self, times: u32) {
             for _ in 0..times {
@@ -410,6 +458,116 @@ pub(crate) mod tests {
         bench.core.automation.set_paused(false);
         bench.poll(2);
         assert!(!bench.msi_active());
+    }
+
+    #[test]
+    fn monitors_are_left_alone_while_the_displays_are_off() {
+        let mut bench = Bench::new(PC);
+        bench.poll(2);
+        bench.show(Some(LAPTOP));
+        bench.poll(1);
+        bench.core.automation.set_displays_off(true);
+        let before = (bench.accesses(), bench.usb_reads());
+        bench.poll(100);
+        bench.core.automation.set_displays_off(false);
+        bench.poll(3);
+        let after = (bench.accesses(), bench.usb_reads());
+        assert_eq!(after, before, "no access while off and settling");
+        bench.poll(1);
+        assert!(bench.msi_active(), "the old reading does not count");
+        bench.poll(1);
+        assert!(!bench.msi_active());
+    }
+
+    #[test]
+    fn polling_over_usb_never_uses_ddc() {
+        let mut bench = Bench::new(PC);
+        bench.poll(2);
+        let before = bench.accesses();
+        bench.poll(100);
+        // Fällt USB aus, bleibt der Monitor in Ruhe.
+        bench.show(None);
+        bench.poll(100);
+        assert_eq!(bench.accesses(), before);
+    }
+
+    #[test]
+    fn without_usb_the_monitor_is_only_asked_after_an_event() {
+        let mut bench = Bench::without_usb(PC);
+        bench.poll(3);
+        let before = bench.accesses();
+        bench.show(Some(LAPTOP));
+        bench.poll(100);
+        assert_eq!(bench.accesses(), before, "no access without an event");
+        assert!(bench.msi_active());
+        // Fenster geöffnet
+        bench.core.automation.check_now();
+        bench.poll(2);
+        assert!(!bench.msi_active());
+        let before = bench.accesses();
+        bench.poll(100);
+        assert_eq!(bench.accesses(), before);
+        // Fortgesetzt
+        bench.show(Some(PC));
+        bench.core.automation.set_paused(false);
+        bench.poll(2);
+        assert!(bench.msi_active());
+        // Aufgewacht
+        bench.show(Some(LAPTOP));
+        bench.now += Duration::from_secs(3600);
+        bench.poll(2);
+        assert!(!bench.msi_active());
+        // Bildschirme waren aus
+        bench.show(Some(PC));
+        bench.core.automation.set_displays_off(true);
+        bench.poll(100);
+        bench.core.automation.set_displays_off(false);
+        bench.poll(5);
+        assert!(bench.msi_active());
+    }
+
+    #[test]
+    fn silent_monitor_without_usb_is_not_asked_forever() {
+        let mut bench = Bench::without_usb(PC);
+        bench.show(None);
+        bench.poll(20);
+        let before = bench.accesses();
+        bench.poll(100);
+        assert_eq!(bench.accesses(), before);
+    }
+
+    #[test]
+    fn opening_the_window_keeps_a_manual_choice() {
+        let mut bench = Bench::without_usb(LAPTOP);
+        bench.poll(2);
+        bench.core.set_desktop_active("MSI3CD7", true).unwrap();
+        bench.core.automation.check_now();
+        bench.poll(10);
+        assert!(bench.msi_active());
+    }
+
+    #[test]
+    fn failed_rule_after_a_switch_in_the_app_is_retried_without_usb() {
+        let mut bench = Bench::without_usb(PC);
+        bench.poll(3);
+        *bench.desk.fail_apply.lock().unwrap() = true;
+        bench.core.set_input("MSI3CD7", LAPTOP).unwrap();
+        *bench.desk.fail_apply.lock().unwrap() = false;
+        assert!(bench.msi_active());
+        bench.poll(1);
+        assert!(!bench.msi_active());
+    }
+
+    #[test]
+    fn display_standby_keeps_a_manual_choice() {
+        let mut bench = Bench::new(LAPTOP);
+        bench.poll(2);
+        bench.core.set_desktop_active("MSI3CD7", true).unwrap();
+        bench.core.automation.set_displays_off(true);
+        bench.poll(100);
+        bench.core.automation.set_displays_off(false);
+        bench.poll(10);
+        assert!(bench.msi_active());
     }
 
     #[test]

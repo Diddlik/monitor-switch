@@ -4,7 +4,7 @@ Monitor Switch is a small Windows tray app for monitors that are connected to tw
 
 ## What it does
 
-- Follows the input: works when you switch in the app and when you switch on the monitor itself
+- Follows the input: works when you switch in the app. If you switch on the monitor itself, the app notices it at once only on the MSI MPG271QX OLED with its USB cable connected to this PC. For other monitors, it notices the switch when you open its window.
 - Input, brightness, contrast and volume of each monitor
 - Turns monitors off and on in Windows by hand
 - One hotkey of your choice that switches a monitor between both computers

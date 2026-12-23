@@ -1,6 +1,7 @@
 //! Handtest an der Hardware mit dem Code der App.
 //! `cycle` schaltet einen Monitor ab und nach 5 Sekunden wieder ein.
-//! Aufruf: `hw list`, `hw cycle <id>` oder `hw <brightness|contrast|volume|input> <id> <wert>`.
+//! `usb` liest nur den Eingang per USB, ohne DDC/CI.
+//! Aufruf: `hw list`, `hw usb <id>`, `hw cycle <id>` oder `hw <brightness|contrast|volume|input> <id> <wert>`.
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -14,6 +15,7 @@ fn main() {
         ["list"] => core
             .read_monitors()
             .map(|m| serde_json::to_string(&m).expect("json")),
+        ["usb", id] => Ok(format!("{:?}", service.read_input_usb(id))),
         ["cycle", id] => core.set_desktop_active(id, false).and_then(|()| {
             let detached = core.read_monitors();
             std::thread::sleep(std::time::Duration::from_secs(5));

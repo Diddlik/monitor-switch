@@ -5,9 +5,11 @@ mod autostart;
 mod commands;
 pub mod ddc;
 pub mod desktop;
+mod display_power;
 pub mod edid;
 mod hotkey;
 pub mod monitor;
+mod msi_usb;
 pub mod nvapi;
 pub mod profile;
 pub mod settings;
@@ -122,6 +124,11 @@ fn resume_automation(app: &AppHandle) {
 }
 
 fn start_automation(app: AppHandle) {
+    let core = Arc::clone(&app.state::<AppState>().core);
+    // Ohne die Meldungen läuft die Automatik auch im Standby der Monitore weiter.
+    if let Err(error) = display_power::watch(move |off| core.automation.set_displays_off(off)) {
+        eprintln!("{error}");
+    }
     std::thread::spawn(move || {
         let state = app.state::<AppState>();
         // Nach einem Absturz: noch abgeschaltete Monitore zurückholen.
